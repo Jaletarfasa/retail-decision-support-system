@@ -39,7 +39,7 @@ The local warehouse and fixture testing patterns were informed by the MIT-licens
 ## Open issues
 
 - Use more controlled, paired samples before drawing performance conclusions. Both measured workloads are synthetic.
-- The lock records versions for the current Windows environment. A second clean environment and cross-platform lock were outside this verification.
+- The lock was verified on Windows with Python 3.12.12. Cross-platform verification remains open.
 - Contract metadata applies to synthetic run data. Historical dimension tracking, external-source contracts, column-level lineage and access enforcement remain future work.
 - An abrupt process kill, power loss, or storage failure can still leave a run marked `started`. Outputs remain in the run directory for inspection. No automatic retention or cleanup is enabled.
 
@@ -67,7 +67,7 @@ The run wrote **29 files totaling 30,770,436 bytes**, including **5,286,046 byte
 | Random Forest | 0.870424 | 1.102982 | 80.1906% | 0.085161 | 0.022731 |
 | Extra Trees | 0.876407 | 1.111650 | 80.7418% | 0.080895 | 0.007310 |
 
-The selected model was Histogram Gradient Boosting. The V2 lock still resolved offline with no changes to the existing environment, and all 65 packages remained compatible. All 17 tests passed in 23.48 seconds, and Streamlit AppTest verified the standard-run catalogue and 100-row preview. The repeat standard run is recorded below. A clean-environment rebuild remains open.
+The selected model was Histogram Gradient Boosting. The V2 lock still resolved offline with no changes to the existing environment, and all 65 packages remained compatible. All 17 tests passed in 23.48 seconds, and Streamlit AppTest verified the standard-run catalogue and 100-row preview. The repeat standard run is recorded below. A fresh Windows Python 3.12.12 environment installed all 65 pinned packages and passed all 17 tests.
 
 ## November 30, 2026 · Failed-run diagnostics and retry
 
