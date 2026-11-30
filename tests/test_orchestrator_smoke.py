@@ -1,7 +1,9 @@
 from __future__ import annotations
 
 from pathlib import Path
-import shutil
+import pytest
+
+from src.utils import read_json
 
 import pandas as pd
 
@@ -10,11 +12,9 @@ from src.forecasting import ModelResult
 from src.storage import RunStorage
 
 
-def test_orchestrator_main_smoke(monkeypatch) -> None:
+def test_orchestrator_main_smoke(monkeypatch, tmp_path) -> None:
     repo_root = Path(__file__).resolve().parents[1]
-    temp_root = repo_root / ".pytest_tmp" / "orchestrator_smoke"
-    if temp_root.exists():
-        shutil.rmtree(temp_root)
+    temp_root = tmp_path
 
     def small_store_metadata(_: int, seed: int = 42) -> pd.DataFrame:
         return pd.DataFrame(
@@ -125,3 +125,66 @@ def test_orchestrator_main_smoke(monkeypatch) -> None:
     assert (run_dir / "manifest.json").exists()
     assert (run_dir / "selection" / "model_comparison.csv").exists()
     assert (run_dir / "dashboard" / "dashboard_executive_summary.csv").exists()
+
+    manifest = read_json(run_dir / "manifest.json")
+    assert manifest["status"] == "completed"
+    architecture = manifest["architecture"]
+    assert all(not errors for errors in architecture["validation"].values())
+    assert {item["layer"] for item in architecture["datasets"]} == {"bronze", "silver", "gold"}
+    assert all((run_dir / item["path"]).stat().st_size == item["bytes"] for item in architecture["datasets"])
+
+    bronze = RunStorage.preview_parquet(run_dir, "bronze", "sales_transactions", limit=1000)
+    fact = RunStorage.preview_parquet(run_dir, "silver", "fact_daily_sales", limit=1000)
+    daily = RunStorage.preview_parquet(run_dir, "gold", "daily_store_sales")
+    assert len(bronze) == len(fact) == 160
+    expected = bronze.groupby(["date", "store_id"], as_index=False)["units_sold"].sum()
+    keys = ["date", "store_id"]
+    pd.testing.assert_frame_equal(
+        daily[[*keys, "units_sold"]].sort_values(keys).reset_index(drop=True),
+        expected.sort_values(keys).reset_index(drop=True),
+        check_dtype=False,
+    )
+    storage = RunStorage(temp_root, run_dir.name)
+    assert storage.read_sql("SELECT COUNT(*) AS n FROM sales_transactions").loc[0, "n"] == len(bronze)
+
+    # Duplicate the source grain and verify the governed layers are withheld.
+    def duplicate_sales(*args, **kwargs):
+        sales = small_daily_sales(*args, **kwargs)
+        return pd.concat([sales, sales.iloc[:1]], ignore_index=True)
+
+    monkeypatch.setattr(orchestrator, "generate_daily_sales", duplicate_sales)
+    with pytest.raises(ValueError, match="Source contract failed"):
+        orchestrator.main()
+    failed_dir = sorted((temp_root / "runs").glob("run_*"))[-1]
+    assert failed_dir != run_dir
+    failed = read_json(failed_dir / "manifest.json")
+    assert failed["status"] == "failed"
+    assert "duplicate keys" in failed["architecture"]["validation"]["sales_transactions"][0]
+    assert not (failed_dir / "gold").exists()
+
+    assert failed["stage"] == "validate_sources"
+
+    def fail_training(*args, **kwargs):
+        raise RuntimeError("training failed in smoke test")
+
+    monkeypatch.setattr(orchestrator, "generate_daily_sales", small_daily_sales)
+    with monkeypatch.context() as failing:
+        failing.setattr(orchestrator, "fit_and_score_models", fail_training)
+        with pytest.raises(RuntimeError, match="training failed in smoke test"):
+            orchestrator.main()
+
+    training_dir = sorted((temp_root / "runs").glob("run_*"))[-1]
+    failure = read_json(training_dir / "manifest.json")
+    assert failure["status"] == "failed"
+    assert failure["stage"] == "forecast"
+    assert failure["error"] == {"type": "RuntimeError", "message": "training failed in smoke test"}
+    assert len(failure["architecture"]["datasets"]) == 9
+    feature_path = training_dir / "features" / "feature_sample.csv"
+    saved_features = feature_path.read_bytes()
+
+    orchestrator.main()
+    retry_dir = sorted((temp_root / "runs").glob("run_*"))[-1]
+    assert retry_dir != training_dir
+    assert read_json(retry_dir / "manifest.json")["status"] == "completed"
+    assert read_json(training_dir / "manifest.json") == failure
+    assert feature_path.read_bytes() == saved_features

@@ -1290,8 +1290,76 @@ st.markdown(
 # -------------------------------------------------
 # Sidebar
 # -------------------------------------------------
+def render_data_architecture() -> None:
+    import yaml
+
+    from src.storage import RunStorage
+    from src.utils import read_json
+
+    st.header("Data Architecture Control Centre")
+    settings = yaml.safe_load((PROJECT_ROOT / "config/storage_config.yaml").read_text(encoding="utf-8"))
+    run_root = PROJECT_ROOT / settings["artifact_root"] / "runs"
+    runs = sorted((path.parent for path in run_root.glob("*/manifest.json")), reverse=True)
+    if not runs:
+        st.info("Run the retail pipeline to populate the architecture catalogue.")
+        return
+
+    chosen = st.selectbox("Pipeline run", runs, format_func=lambda path: path.name)
+    try:
+        manifest = read_json(chosen / "manifest.json")
+    except (OSError, ValueError) as exc:
+        st.error(f"Could not read the run manifest: {exc}")
+        return
+
+    st.caption(f"Status: {manifest.get('status', 'unknown')} · Mode: {manifest.get('runtime_mode', 'unknown')}")
+    if manifest.get("status") == "failed":
+        failure = manifest.get("error", {})
+        st.error(f"Pipeline failed during {manifest.get('stage', 'an unrecorded stage')}.")
+        if failure:
+            st.text(f"{failure['type']}: {failure['message']}")
+        st.caption("The catalogue below may contain partial results.")
+
+    architecture = manifest.get("architecture")
+    if not architecture:
+        st.info("This run has no published architecture catalogue.")
+        return
+
+    st.caption(
+        f"Contract v{architecture['contract_version']} · "
+        f"{architecture['owner']} · {architecture['classification']} data"
+    )
+    st.subheader("Data quality")
+    quality = [
+        {"Dataset": name, "Status": "Failed" if errors else "Passed", "Issues": " | ".join(errors)}
+        for name, errors in architecture["validation"].items()
+    ]
+    if quality:
+        st.dataframe(pd.DataFrame(quality), hide_index=True)
+    else:
+        st.info("No source validation results were recorded.")
+
+    st.subheader("Datasets and lineage")
+    datasets = architecture["datasets"]
+    if not datasets:
+        return
+    st.dataframe(pd.DataFrame(datasets), hide_index=True)
+    lookup = {f"{item['layer']}/{item['dataset']}": item for item in datasets}
+    selected = st.selectbox("Preview up to 100 rows", list(lookup))
+    try:
+        import duckdb
+    except ImportError:
+        st.error("Install the V2 dependencies to preview Parquet datasets.")
+        return
+    try:
+        entry = lookup[selected]
+        st.dataframe(RunStorage.preview_parquet(chosen, entry["layer"], entry["dataset"]), hide_index=True)
+    except (duckdb.Error, OSError, ValueError) as exc:
+        st.error(f"Could not open the Parquet preview: {exc}")
+
+
 NAV_OPTIONS = [
     "Overview",
+    "Data Architecture Control Centre",
     "Executive Summary",
     "Trust Infrastructure",
     "Model Comparison",
@@ -1445,6 +1513,9 @@ if page == "Overview":
 
     with st.expander("Enforced Guardrail Status"):
         st.dataframe(dataset_guardrail_status, width="stretch", hide_index=True)
+
+elif page == "Data Architecture Control Centre":
+    render_data_architecture()
 
 elif page == "Executive Summary":
     st.markdown("<div class='section-title'>Executive Summary</div>", unsafe_allow_html=True)

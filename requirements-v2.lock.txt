@@ -1,0 +1,2 @@
+-r requirements-baseline.lock.txt
+duckdb==2.0.0

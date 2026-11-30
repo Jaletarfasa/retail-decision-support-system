@@ -7,7 +7,7 @@ from typing import Any
 
 
 def make_run_id(prefix: str = "run") -> str:
-    return f"{prefix}_{datetime.now().strftime('%Y%m%d_%H%M%S')}"
+    return f"{prefix}_{datetime.now().strftime('%Y%m%d_%H%M%S_%f')}"
 
 
 def ensure_dir(path: str | Path) -> Path:
