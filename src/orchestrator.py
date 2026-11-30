@@ -14,7 +14,7 @@ from src.data_generation import (
     generate_candidate_sites,
     generate_daily_sales,
 )
-from src.validation import run_source_validations
+from src.validation import SALES_KEY, SOURCE_KEYS, run_source_validations
 from src.feature_engineering import build_features
 from src.forecasting import time_split, fit_and_score_models
 from src.model_selection import build_model_comparison, select_champion_and_challenger
@@ -65,10 +65,47 @@ def main() -> None:
     storage_cfg = yaml.safe_load(Path("config/storage_config.yaml").read_text())
     runtime_mode, data_cfg, runtime_model_cfg, runtime_monitoring_cfg = _resolve_runtime_settings(app_cfg, model_cfg, monitoring_cfg)
 
+    medallion = storage_cfg.get("medallion_enabled", False)
     run_id = make_run_id()
     storage = RunStorage(storage_cfg["artifact_root"], run_id)
-    storage.write_manifest({"run_id": run_id, "status": "started", "app_version": app_cfg["app_version"], "runtime_mode": runtime_mode})
+    manifest = {
+        "run_id": run_id, "status": "started", "app_version": app_cfg["app_version"],
+        "runtime_mode": runtime_mode,
+    }
+    storage.write_manifest(manifest)
 
+    try:
+        _run_pipeline(storage, manifest, data_cfg, runtime_model_cfg, runtime_monitoring_cfg, medallion)
+        manifest["stage"] = "publish_manifest"
+        manifest["status"] = "completed"
+        storage.write_manifest(manifest)
+    except (Exception, KeyboardInterrupt) as error:
+        manifest["status"] = "failed"
+        manifest["error"] = {"type": type(error).__name__, "message": str(error)}
+        try:
+            storage.write_manifest(manifest)
+        except Exception as manifest_error:
+            error.add_note(f"Could not record the failed run: {manifest_error}")
+        raise
+
+    print(f"Run complete: {run_id}")
+
+
+def _run_pipeline(
+    storage: RunStorage, manifest: dict, data_cfg: dict,
+    runtime_model_cfg: dict, runtime_monitoring_cfg: dict, medallion: bool,
+) -> None:
+    datasets = []
+    if medallion:
+        manifest["architecture"] = {
+            "contract_version": "1",
+            "owner": "Retail Intelligence Platform",
+            "classification": "synthetic",
+            "validation": {},
+            "datasets": datasets,
+        }
+
+    manifest["stage"] = "generate_sources"
     stores = generate_store_metadata(data_cfg["n_stores"])
     skus = generate_sku_metadata(data_cfg["n_skus"])
     inventory = generate_inventory_snapshot(stores["store_id"], skus["sku_id"])
@@ -77,24 +114,56 @@ def main() -> None:
     sales["sales_dollars"] = sales["units_sold"] * sales["price"]
     sales["gross_margin_dollars"] = sales["sales_dollars"] * sales["margin_pct"]
 
-    for name, df in {
+    source_tables = {
         "sales_transactions": sales,
         "store_metadata": stores,
         "sku_metadata": skus,
         "inventory_snapshot": inventory,
         "candidate_sites": sites,
-    }.items():
+    }
+    manifest["stage"] = "write_sources"
+    for name, df in source_tables.items():
+        if medallion:
+            datasets.append(storage.save_parquet(
+                df, "bronze", name, grain=SOURCE_KEYS[name], inputs=["src.data_generation"]
+            ))
         storage.save_table_sqlite(df, name)
         storage.save_csv(df, f"{name}.csv", "source")
 
-    validation_results = run_source_validations({"sales_transactions": sales})
+    manifest["stage"] = "validate_sources"
+    validation_results = run_source_validations(source_tables, require_dimensions=medallion)
+    if medallion:
+        manifest["architecture"]["validation"] = validation_results
     pd.DataFrame([
         {"table": k, "errors": "; ".join(v)} for k, v in validation_results.items()
     ]).to_csv(storage.paths["logs"] / "validation_results.csv", index=False)
 
+    if medallion:
+        if any(validation_results.values()):
+            raise ValueError("Source contract failed. See logs/validation_results.csv.")
+
+        manifest["stage"] = "write_silver_gold"
+        fact = sales[[*SALES_KEY, "units_sold", "price", "promo", "sales_dollars", "gross_margin_dollars"]]
+        for frame, dataset, source in (
+            (stores, "dim_store", "store_metadata"),
+            (skus, "dim_sku", "sku_metadata"),
+            (fact, "fact_daily_sales", "sales_transactions"),
+        ):
+            datasets.append(storage.save_parquet(
+                frame, "silver", dataset, grain=SOURCE_KEYS[source], inputs=[f"bronze/{source}"]
+            ))
+        daily = fact.groupby(["date", "store_id"], as_index=False)[
+            ["units_sold", "sales_dollars", "gross_margin_dollars"]
+        ].sum()
+        datasets.append(storage.save_parquet(
+            daily, "gold", "daily_store_sales", grain=["date", "store_id"], inputs=["silver/fact_daily_sales"]
+        ))
+
+    manifest["stage"] = "build_features"
     feat = build_features(sales, stores)
     storage.save_csv(feat.head(5000), "feature_sample.csv", "features")
 
+    manifest["stage"] = "forecast"
     train_df, test_df = time_split(feat, test_days=runtime_model_cfg["test_days"])
     feature_cols = [
         "store_id", "sku_id", "price", "promo", "lag_1", "lag_7", "lag_28",
@@ -117,6 +186,7 @@ def main() -> None:
     storage.save_csv(comp, "model_comparison.csv", "selection")
     storage.save_table_sqlite(comp, "dashboard_model_comparison")
 
+    manifest["stage"] = "decision_analytics"
     scored = test_df.copy()
     scored["forecast_units"] = champion.preds
 
@@ -155,12 +225,12 @@ def main() -> None:
         (dept_dash, "dashboard_department_forecast.csv", "dashboard", "dashboard_department_forecast"),
     ]
 
+    manifest["stage"] = "write_outputs"
     for df, fn, section, table in outputs:
         storage.save_csv(df, fn, section)
         storage.save_table_sqlite(df, table)
 
-    storage.write_manifest({"run_id": run_id, "status": "completed", "app_version": app_cfg["app_version"], "champion_model": champion.model_name, "runtime_mode": runtime_mode})
-    print(f"Run complete: {run_id}")
+    manifest["champion_model"] = champion.model_name
 
 
 if __name__ == "__main__":
