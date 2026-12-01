@@ -1,7 +1,5 @@
-﻿streamlit
-pandas
-numpy
-matplotlib
-pydantic
-PyYAML
+streamlit==1.67.0
+pandas==2.2.3
+matplotlib==3.10.8
+PyYAML==6.0.3
 duckdb==2.0.0

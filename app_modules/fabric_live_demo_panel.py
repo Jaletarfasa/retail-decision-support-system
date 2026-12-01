@@ -15,7 +15,6 @@ from __future__ import annotations
 
 from pathlib import Path
 import json
-from datetime import datetime, timezone
 
 import pandas as pd
 import streamlit as st
@@ -101,24 +100,24 @@ def render_fabric_live_demo_panel(project_root: Path | str = Path(".")) -> None:
     if workspaces.empty:
         st.write("No workspace inventory found.")
     else:
-        st.dataframe(workspaces, use_container_width=True)
+        st.dataframe(workspaces, width="stretch")
 
     st.markdown("#### Item inventory")
     if items.empty:
         st.write("No item inventory found.")
     else:
-        st.dataframe(items, use_container_width=True)
+        st.dataframe(items, width="stretch")
 
     st.markdown("#### Claim boundary")
     if claims.empty:
         st.write("No claim boundary file found.")
     else:
-        st.dataframe(claims, use_container_width=True)
+        st.dataframe(claims, width="stretch")
 
     st.markdown("#### Screenshot register")
     if screenshots.empty:
         st.write("No screenshot register entries found.")
     else:
-        st.dataframe(screenshots, use_container_width=True)
+        st.dataframe(screenshots, width="stretch")
 
     st.caption(f"Latest workspace evidence timestamp: {_latest_timestamp(workspaces)}")

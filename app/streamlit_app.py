@@ -112,9 +112,9 @@ st.set_page_config(
 # -------------------------------------------------
 APP_DIR = Path(__file__).resolve().parent
 PROJECT_ROOT = APP_DIR.parent
+V2_SNAPSHOT = PROJECT_ROOT / "artifacts" / "demo" / "v2"
 OUTPUTS_DIR = PROJECT_ROOT / "outputs"
 DATA_DIR = PROJECT_ROOT / "data"
-ASSETS_DIR = PROJECT_ROOT / "assets" / "animations"
 
 # Enterprise upgrade output locations
 ENTERPRISE_GOLD_DIR = PROJECT_ROOT / "data" / "enterprise_upgrade" / "gold"
@@ -294,12 +294,12 @@ def locate_any_csv(candidates: List[str]) -> Optional[Path]:
     return None
 
 
-@st.cache_data(show_spinner=False)
-def read_csv_cached(path: str, modified_time: float) -> pd.DataFrame:
+@st.cache_data(show_spinner=False, max_entries=128)
+def read_csv_cached(path: str, modified_time: int) -> pd.DataFrame:
     # modified_time is part of the cache key, so a redeployed or regenerated file is re-read.
     try:
         return pd.read_csv(path)
-    except Exception:
+    except (OSError, UnicodeError, pd.errors.ParserError, pd.errors.EmptyDataError):
         return pd.DataFrame()
 
 
@@ -307,14 +307,14 @@ def load_named_csv(filename: str) -> pd.DataFrame:
     path = locate_named_csv(filename)
     if path is None:
         return pd.DataFrame()
-    return read_csv_cached(str(path), path.stat().st_mtime)
+    return read_csv_cached(str(path), path.stat().st_mtime_ns)
 
 
 def load_any_csv(candidates: List[str]) -> pd.DataFrame:
     path = locate_any_csv(candidates)
     if path is None:
         return pd.DataFrame()
-    return read_csv_cached(str(path), path.stat().st_mtime)
+    return read_csv_cached(str(path), path.stat().st_mtime_ns)
 
 
 def check_required_datasets() -> pd.DataFrame:
@@ -350,28 +350,6 @@ def enforce_required_datasets(strict: bool = False) -> pd.DataFrame:
         )
         st.stop()
     return status_df
-
-
-def numeric_summary_card(df: pd.DataFrame) -> Dict[str, float]:
-    out: Dict[str, float] = {}
-    if df.empty:
-        return out
-    out["rows"] = float(len(df))
-    out["cols"] = float(df.shape[1])
-
-    if "forecast_units" in df.columns:
-        out["forecast_units_sum"] = float(
-            pd.to_numeric(df["forecast_units"], errors="coerce").fillna(0).sum()
-        )
-    if "recommended_reorder_qty" in df.columns:
-        out["reorder_sum"] = float(
-            pd.to_numeric(df["recommended_reorder_qty"], errors="coerce").fillna(0).sum()
-        )
-    if "store_id" in df.columns:
-        out["stores"] = float(df["store_id"].nunique())
-    if "sku_id" in df.columns:
-        out["skus"] = float(df["sku_id"].nunique())
-    return out
 
 
 def build_filter_options(frames: List[pd.DataFrame]) -> Dict[str, List[str]]:
@@ -529,6 +507,7 @@ def render_top_chart(
     ax.tick_params(axis="x", rotation=45)
     fig.tight_layout()
     st.pyplot(fig)
+    plt.close(fig)
 
 
 def render_decision_summary(title: str, bullets: List[str]) -> None:
@@ -1150,12 +1129,6 @@ site_df = load_any_csv(["optimized_site_selection.csv", "site_selection_rankings
 agent_df = load_named_csv("agent_answers.csv")
 watch_df = load_named_csv("store_watchlist.csv")
 
-# Large enterprise-upgrade silver datasets
-silver_sales_enriched_df = load_named_csv("silver_sales_enriched.csv")
-silver_daily_sku_store_demand_df = load_named_csv("silver_daily_sku_store_demand.csv")
-silver_inventory_enriched_df = load_named_csv("silver_inventory_enriched.csv")
-silver_pos_transaction_lines_df = load_named_csv("silver_pos_transaction_lines.csv")
-
 maturity_df = load_named_csv("dashboard_pipeline_maturity.csv")
 
 # Fabric-ready governance artifacts
@@ -1205,10 +1178,6 @@ schema_memory_answer_examples_df = load_named_csv("schema_agent_memory_answer_ex
 dataset_guardrail_status = enforce_required_datasets(strict=False)
 
 browser_tables: Dict[str, pd.DataFrame] = {
-    "silver_sales_enriched.csv": silver_sales_enriched_df,
-    "silver_daily_sku_store_demand.csv": silver_daily_sku_store_demand_df,
-    "silver_inventory_enriched.csv": silver_inventory_enriched_df,
-    "silver_pos_transaction_lines.csv": silver_pos_transaction_lines_df,
     "dashboard_executive_summary.csv": exec_df,
     "dashboard_model_comparison.csv": model_df,
     "dashboard_store_forecast.csv": store_df,
@@ -1279,8 +1248,7 @@ st.markdown(
 <div class="hero-box">
     <div class="main-title">Retail Decision Support System</div>
     <div class="sub-title">
-        End-to-end retail analytics with classical ML, deep tabular models, lightweight MCP-style orchestration,
-        explainable visuals, and demo-safe execution.
+        Retail Intelligence Platform V2 · Synthetic data and recorded pipeline outputs
     </div>
 </div>
 """,
@@ -1290,33 +1258,52 @@ st.markdown(
 # -------------------------------------------------
 # Sidebar
 # -------------------------------------------------
+@st.cache_data(show_spinner=False, max_entries=24)
+def cached_parquet_preview(path: Path, layer: str, dataset: str, modified_time: int) -> pd.DataFrame:
+    from src.storage import RunStorage
+
+    return RunStorage.preview_parquet(path, layer, dataset)
+
+
 def render_data_architecture() -> None:
     import yaml
 
-    from src.storage import RunStorage
     from src.utils import read_json
 
     st.header("Data Architecture Control Centre")
     settings = yaml.safe_load((PROJECT_ROOT / "config/storage_config.yaml").read_text(encoding="utf-8"))
     run_root = PROJECT_ROOT / settings["artifact_root"] / "runs"
-    runs = sorted((path.parent for path in run_root.glob("*/manifest.json")), reverse=True)
+    runs = {
+        f"Local run · {path.parent.name}": path.parent
+        for path in sorted(run_root.glob("*/manifest.json"), reverse=True)
+    }
+    if (V2_SNAPSHOT / "manifest.json").is_file():
+        runs = {"Bundled V2 demo run": V2_SNAPSHOT, **runs}
     if not runs:
         st.info("Run the retail pipeline to populate the architecture catalogue.")
         return
 
-    chosen = st.selectbox("Pipeline run", runs, format_func=lambda path: path.name)
+    choice = st.selectbox("Pipeline run", list(runs))
+    chosen = runs[choice]
     try:
         manifest = read_json(chosen / "manifest.json")
     except (OSError, ValueError) as exc:
         st.error(f"Could not read the run manifest: {exc}")
         return
 
-    st.caption(f"Status: {manifest.get('status', 'unknown')} · Mode: {manifest.get('runtime_mode', 'unknown')}")
+    st.caption(
+        f"Run {manifest.get('run_id', chosen.name)} · "
+        f"Status {manifest.get('status', 'unknown')} · "
+        f"Mode {manifest.get('runtime_mode', 'unknown')} · "
+        f"Last recorded stage {manifest.get('stage', 'unrecorded')}"
+    )
+    if manifest.get("champion_model"):
+        st.caption(f"Run champion: {manifest['champion_model']}")
     if manifest.get("status") == "failed":
         failure = manifest.get("error", {})
         st.error(f"Pipeline failed during {manifest.get('stage', 'an unrecorded stage')}.")
         if failure:
-            st.text(f"{failure['type']}: {failure['message']}")
+            st.text(f"{failure.get('type', 'Error')}: {failure.get('message', '')}")
         st.caption("The catalogue below may contain partial results.")
 
     architecture = manifest.get("architecture")
@@ -1328,77 +1315,127 @@ def render_data_architecture() -> None:
         f"Contract v{architecture['contract_version']} · "
         f"{architecture['owner']} · {architecture['classification']} data"
     )
-    st.subheader("Data quality")
     quality = [
         {"Dataset": name, "Status": "Failed" if errors else "Passed", "Issues": " | ".join(errors)}
         for name, errors in architecture["validation"].items()
     ]
-    if quality:
-        st.dataframe(pd.DataFrame(quality), hide_index=True)
-    else:
-        st.info("No source validation results were recorded.")
+    datasets = pd.DataFrame(architecture["datasets"])
+    overview, checks, storage = st.tabs(["Datasets and lineage", "Data quality", "Storage and benchmarks"])
+    with checks:
+        if quality:
+            st.dataframe(pd.DataFrame(quality), hide_index=True)
+        else:
+            st.info("No source validation results were recorded.")
+    with storage:
+        if not datasets.empty:
+            st.caption("Manifest totals cover Zstandard-compressed Parquet. CSV and SQLite are outside these totals.")
+            layer_sizes = datasets.groupby("layer", sort=False).agg(
+                datasets=("dataset", "size"), rows=("rows", "sum"), parquet_bytes=("bytes", "sum")
+            )
+            st.dataframe(layer_sizes.reset_index(), hide_index=True)
+        st.subheader("Recorded synthetic benchmarks")
+        st.caption(
+            "Source: docs/retail_v2_milestones.md. Timings cover the full pipeline on Windows. "
+            "Uncontrolled run conditions limit comparisons."
+        )
+        st.dataframe(load_named_csv("retail_v2_benchmarks.csv"), hide_index=True)
+    with overview:
+        if datasets.empty:
+            st.info("No Parquet datasets were published.")
+            return
+        layer = st.selectbox("Storage layer", ["All", *datasets["layer"].unique()])
+        visible = datasets if layer == "All" else datasets[datasets["layer"] == layer]
+        st.dataframe(visible, hide_index=True)
+        lookup = {f"{item['layer']}/{item['dataset']}": item for item in visible.to_dict("records")}
+        entry = lookup[st.selectbox("Preview up to 100 rows", list(lookup))]
+        st.caption(f"Dataset grain: {', '.join(entry['grain'])} · Inputs: {', '.join(entry['inputs'])}")
+        try:
+            import duckdb
+        except ImportError:
+            st.error("Install DuckDB to preview Parquet datasets.")
+            return
 
-    st.subheader("Datasets and lineage")
-    datasets = architecture["datasets"]
-    if not datasets:
-        return
-    st.dataframe(pd.DataFrame(datasets), hide_index=True)
-    lookup = {f"{item['layer']}/{item['dataset']}": item for item in datasets}
-    selected = st.selectbox("Preview up to 100 rows", list(lookup))
-    try:
-        import duckdb
-    except ImportError:
-        st.error("Install the V2 dependencies to preview Parquet datasets.")
-        return
-    try:
-        entry = lookup[selected]
-        st.dataframe(RunStorage.preview_parquet(chosen, entry["layer"], entry["dataset"]), hide_index=True)
-    except (duckdb.Error, OSError, ValueError) as exc:
-        st.error(f"Could not open the Parquet preview: {exc}")
+        try:
+            modified_time = (chosen / entry["path"]).stat().st_mtime_ns
+            preview = cached_parquet_preview(chosen, entry["layer"], entry["dataset"], modified_time)
+            st.dataframe(preview, hide_index=True)
+        except (duckdb.Error, OSError, ValueError) as exc:
+            st.error(f"Could not open the Parquet preview: {exc}")
 
 
-NAV_OPTIONS = [
-    "Overview",
-    "Data Architecture Control Centre",
-    "Executive Summary",
-    "Trust Infrastructure",
-    "Model Comparison",
-    "Forecasts",
-    "Inventory & Actions",
-    "Monitoring",
-    "Workflow Automation",
-    "Agent & Watchlist",
-    "Pipeline Maturity",
-    "API Connectors",
-    "Real Agents",
-    "Agent Memory",
-    "Evidence Boundary",
-    "Fabric Readiness",
-    "Fabric Live Demo",
-    "Data Browser",
-    "Explainers",
-]
-enforce_required_sections(NAV_OPTIONS)
+V2_VIEWS = {
+    "V2 Run Model Comparison": (
+        ("Candidate results (WMAPE ratio)", "selection/model_comparison.csv", "mae"),
+    ),
+    "V2 Run Forecasts": (
+        ("Store forecast summary", "dashboard/dashboard_store_forecast.csv", "forecast_units"),
+        ("Department forecast summary", "dashboard/dashboard_department_forecast.csv", "forecast_units"),
+    ),
+    "V2 Run Inventory and Sites": (
+        ("Reorder recommendations", "inventory/inventory_recommendations.csv", "recommended_reorder_qty"),
+        ("Budget-constrained site selection", "optimization/optimized_site_selection.csv", None),
+    ),
+    "Promotion and Assortment": (
+        ("Promotion metrics (ratios)", "promotion/promotion_analytics.csv", None),
+        ("Assortment health by store", "assortment/assortment_health.csv", None),
+    ),
+    "V2 Run Monitoring": (
+        ("Drift monitor", "monitoring/drift_monitor.csv", None),
+        ("Retraining assessment", "retraining/retraining_audit.csv", None),
+    ),
+}
+
+
+def render_v2_view(view: str) -> None:
+    st.header(view)
+    st.caption("Precomputed exports from the bundled V2 synthetic demo run.")
+    if view == "Promotion and Assortment":
+        st.caption("Promotion lift compares observed promotional and non-promotional outcomes.")
+    elif view == "V2 Run Inventory and Sites":
+        st.caption("The site optimizer allows partial allocations. Selected fraction is the share allocated to each site.")
+    elif view == "V2 Run Monitoring":
+        st.caption("The audit records a rule-based retraining assessment.")
+    for title, source, sort_column in V2_VIEWS[view]:
+        path = V2_SNAPSHOT / source
+        frame = read_csv_cached(str(path), path.stat().st_mtime_ns) if path.is_file() else pd.DataFrame()
+        st.caption(source)
+        render_dataframe_panel(title, frame, sort_col=sort_column, ascending=sort_column == "mae")
+
+
+SECTIONS = {
+    "Executive Intelligence": ["Overview", "Executive Summary"],
+    "Data Architecture": ["Data Architecture Control Centre", "Pipeline Maturity", "Data Browser", "Explainers"],
+    "Data Quality and Governance": ["Trust Infrastructure", "Evidence Boundary", "Fabric Readiness", "Fabric Live Demo"],
+    "Forecasting and Model Intelligence": ["Model Comparison", "Forecasts", "V2 Run Model Comparison", "V2 Run Forecasts"],
+    "Inventory Optimization": ["Inventory & Actions", "V2 Run Inventory and Sites"],
+    "Commercial Intelligence": ["Promotion and Assortment"],
+    "MLOps and Monitoring": ["Monitoring", "V2 Run Monitoring", "Workflow Automation", "API Connectors"],
+    "Decision Intelligence": ["Agent & Watchlist", "Real Agents", "Agent Memory"],
+}
+enforce_required_sections([view for views in SECTIONS.values() for view in views])
 
 st.sidebar.title("Decision Modules")
-page = st.sidebar.radio("Choose a view", NAV_OPTIONS)
+section = st.sidebar.selectbox("Section", list(SECTIONS))
+page = st.sidebar.radio("Choose a view", SECTIONS[section])
 
 page_frames = page_filter_frames(page)
 page_filter_options = build_filter_options(page_frames)
 
 st.sidebar.markdown("---")
-st.sidebar.markdown("**Retail Filters**")
-region_filter = st.sidebar.selectbox("Region", page_filter_options["region"], key=f"{page}_region")
-store_filter = st.sidebar.selectbox("Store", page_filter_options["store_id"], key=f"{page}_store")
-department_filter = st.sidebar.selectbox("Department", page_filter_options["department"], key=f"{page}_department")
-category_filter = st.sidebar.selectbox("Category", page_filter_options["category"], key=f"{page}_category")
-sku_filter = st.sidebar.selectbox("SKU", page_filter_options["sku_id"], key=f"{page}_sku")
-brand_filter = st.sidebar.selectbox("Brand", page_filter_options["brand"], key=f"{page}_brand")
+if page_frames:
+    st.sidebar.markdown("**Retail Filters**")
+    region_filter = st.sidebar.selectbox("Region", page_filter_options["region"], key=f"{page}_region")
+    store_filter = st.sidebar.selectbox("Store", page_filter_options["store_id"], key=f"{page}_store")
+    department_filter = st.sidebar.selectbox("Department", page_filter_options["department"], key=f"{page}_department")
+    category_filter = st.sidebar.selectbox("Category", page_filter_options["category"], key=f"{page}_category")
+    sku_filter = st.sidebar.selectbox("SKU", page_filter_options["sku_id"], key=f"{page}_sku")
+    brand_filter = st.sidebar.selectbox("Brand", page_filter_options["brand"], key=f"{page}_brand")
+else:
+    region_filter = store_filter = department_filter = category_filter = sku_filter = brand_filter = "All"
 
 st.sidebar.markdown("---")
 st.sidebar.markdown("**Source mode**")
-st.sidebar.caption("Primary source: original flat CSV files + enterprise upgrade outputs when available")
-st.sidebar.caption(f"Assets: {ASSETS_DIR}")
+st.sidebar.caption("Bundled V2 synthetic run" if page in V2_VIEWS else "Synthetic demo · precomputed outputs")
 
 current_filters = active_filter_dict(
     region_filter,
@@ -1440,44 +1477,19 @@ if page == "Overview":
             "Required dataset guardrail warning: " + ", ".join(missing_required),
             "watch",
         )
-    else:
-        status_box("Dashboard loaded successfully from the original CSV source.", "good")
 
-    kpi_payloads: List[tuple[str, str, str]] = []
-
-    if not exec_df_f.empty:
-        summary_stats = numeric_summary_card(exec_df_f)
-        for idx, (k, v) in enumerate(summary_stats.items()):
-            if idx >= 4:
-                break
-            kpi_payloads.append(
-                (
-                    k.replace("_", " ").title(),
-                    format_kpi(v),
-                    ["blue-card", "green-card", "amber-card", "purple-card"][idx],
-                )
-            )
-
-    if not kpi_payloads and not reorder_df_f.empty:
-        inv_stats = numeric_summary_card(reorder_df_f)
-        for idx, (k, v) in enumerate(inv_stats.items()):
-            if idx >= 4:
-                break
-            kpi_payloads.append(
-                (
-                    k.replace("_", " ").title(),
-                    format_kpi(v),
-                    ["blue-card", "green-card", "amber-card", "purple-card"][idx],
-                )
-            )
-
-    if not kpi_payloads and not model_df_f.empty:
-        kpi_payloads.append(("Model Rows", format_kpi(float(len(model_df_f))), "blue-card"))
-
-    while len(kpi_payloads) < 4:
-        kpi_payloads.append((f"Metric {len(kpi_payloads)+1}", "N/A", "slate-card"))
-
-    render_kpi_row(kpi_payloads[:4])
+    if {"metric", "value"}.issubset(exec_df_f.columns):
+        values = exec_df_f.set_index("metric")["value"]
+        columns = st.columns(4)
+        columns[0].metric("Snapshot champion", str(values.get("champion_model_type", "Unavailable")))
+        for column, label, key, style in (
+            (columns[1], "Test MAE", "champion_test_mae", ".4f"),
+            (columns[2], "Test WMAPE", "champion_test_wmape", ".2%"),
+            (columns[3], "Selected sites", "num_selected_sites", ",.0f"),
+        ):
+            value = pd.to_numeric(values.get(key), errors="coerce")
+            column.metric(label, format(value, style) if pd.notna(value) else "Unavailable")
+        st.caption("Source: dashboard_executive_summary.csv · Legacy synthetic decision snapshot.")
 
     left, right = st.columns([1.2, 1.8])
     with left:
@@ -1565,7 +1577,7 @@ It focuses on:
             key="fabric_artifact_select"
         )
         st.caption(f"Source: {selected}")
-        st.dataframe(fabric_hits[selected], use_container_width=True, hide_index=True)
+        st.dataframe(fabric_hits[selected], width="stretch", hide_index=True)
 
 
 elif page == "Model Comparison":
@@ -1602,6 +1614,9 @@ elif page == "Model Comparison":
         "model_comparison_filtered.csv",
     )
     render_dataframe_panel("Model Comparison", model_df_f, sort_col="mae", ascending=True)
+
+elif page in V2_VIEWS:
+    render_v2_view(page)
 
 elif page == "Forecasts":
     st.markdown("<div class='section-title'>Forecasts</div>", unsafe_allow_html=True)
@@ -1844,7 +1859,7 @@ forecast outputs -> drift monitor -> retraining status -> inventory recommendati
             key="n8n_artifact_select"
         )
         st.caption(f"Source: {selected}")
-        st.dataframe(n8n_hits[selected], use_container_width=True, hide_index=True)
+        st.dataframe(n8n_hits[selected], width="stretch", hide_index=True)
 
 
 elif page == "Agent & Watchlist":
@@ -1989,18 +2004,14 @@ elif page == "Fabric Live Demo":
     if render_fabric_live_demo_panel is None:
         st.warning("Fabric Live Demo module is not available. Check app_modules/fabric_live_demo_panel.py.")
     else:
-        render_fabric_live_demo_panel(project_root=".")
+        render_fabric_live_demo_panel(project_root=PROJECT_ROOT)
 
 elif page == "Data Browser":
     st.markdown("<div class='section-title'>Data Browser</div>", unsafe_allow_html=True)
     render_active_filters(current_filters)
 
     filtered_browser_tables: Dict[str, pd.DataFrame] = {
-        "silver_sales_enriched.csv": silver_sales_enriched_df,
-        "silver_daily_sku_store_demand.csv": silver_daily_sku_store_demand_df,
-        "silver_inventory_enriched.csv": silver_inventory_enriched_df,
-        "silver_pos_transaction_lines.csv": silver_pos_transaction_lines_df,
-        "dashboard_executive_summary.csv": exec_df_f,
+                        "dashboard_executive_summary.csv": exec_df_f,
         "dashboard_model_comparison.csv": model_df_f,
         "dashboard_store_forecast.csv": store_df_f,
         "dashboard_department_forecast.csv": dept_df_f,
@@ -2050,6 +2061,13 @@ elif page == "Data Browser":
     "schema_agent_memory_validation_errors.csv": schema_memory_validation_errors_df,
     "schema_agent_memory_answer_examples.csv": schema_memory_answer_examples_df,
     }
+
+    for name in (
+        "silver_sales_enriched.csv", "silver_daily_sku_store_demand.csv",
+        "silver_inventory_enriched.csv", "silver_pos_transaction_lines.csv",
+    ):
+        if locate_named_csv(name) is not None:
+            filtered_browser_tables[name] = load_named_csv(name)
 
     selected_table = st.selectbox(
         "Select a restored table",
