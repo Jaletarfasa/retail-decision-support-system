@@ -33,3 +33,7 @@ The clean clone started from `43bac78` on `main`, which already contains the V2 
 - Python 3.12.14 in a fresh Linux virtual environment installed the five direct Cloud requirements, passed `pip check`, returned a healthy local Streamlit endpoint and loaded all 24 views without importing the training stack.
 - A fresh standard-mode run `run_20261201_093511_374711` completed on Linux and evaluated seven candidates. Histogram Gradient Boosting was selected. Bronze, Silver, Gold and SQLite each reconciled to 155,450 sold units. These results corroborate the recorded standard-run checks. The public bundle uses the smaller demo run.
 - The public bundle contains 192,871 bytes of files, including 182,622 bytes of Parquet. No additional training dependencies, persistent database or duplicate source CSVs are shipped with it.
+
+## Confirmed Community Cloud runtime
+
+The existing app's startup logs report Python 3.14.10. The follow-up release commit uses the pandas and Matplotlib versions observed in those logs for Python 3.14 and pins PyArrow 24.0.0 to match Streamlit's replacement. A clean Linux Python 3.14.10 environment installed the requirements from wheels, passed dependency checks, loaded all 24 views in the two dashboard release tests, and returned a healthy local Streamlit endpoint. The original full pipeline suite was validated separately on Python 3.12.
