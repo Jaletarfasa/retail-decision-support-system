@@ -1,0 +1,145 @@
+{
+  "run_id": "run_20261201_093334_132444",
+  "status": "completed",
+  "app_version": "0.1.0",
+  "runtime_mode": "demo",
+  "architecture": {
+    "contract_version": "1",
+    "owner": "Retail Intelligence Platform",
+    "classification": "synthetic",
+    "validation": {
+      "sales_transactions": [],
+      "store_metadata": [],
+      "sku_metadata": [],
+      "inventory_snapshot": [],
+      "candidate_sites": []
+    },
+    "datasets": [
+      {
+        "layer": "bronze",
+        "dataset": "sales_transactions",
+        "path": "bronze/sales_transactions.parquet",
+        "rows": 4320,
+        "bytes": 84580,
+        "grain": [
+          "date",
+          "store_id",
+          "sku_id"
+        ],
+        "inputs": [
+          "src.data_generation"
+        ]
+      },
+      {
+        "layer": "bronze",
+        "dataset": "store_metadata",
+        "path": "bronze/store_metadata.parquet",
+        "rows": 8,
+        "bytes": 1064,
+        "grain": [
+          "store_id"
+        ],
+        "inputs": [
+          "src.data_generation"
+        ]
+      },
+      {
+        "layer": "bronze",
+        "dataset": "sku_metadata",
+        "path": "bronze/sku_metadata.parquet",
+        "rows": 12,
+        "bytes": 984,
+        "grain": [
+          "sku_id"
+        ],
+        "inputs": [
+          "src.data_generation"
+        ]
+      },
+      {
+        "layer": "bronze",
+        "dataset": "inventory_snapshot",
+        "path": "bronze/inventory_snapshot.parquet",
+        "rows": 96,
+        "bytes": 1335,
+        "grain": [
+          "store_id",
+          "sku_id"
+        ],
+        "inputs": [
+          "src.data_generation"
+        ]
+      },
+      {
+        "layer": "bronze",
+        "dataset": "candidate_sites",
+        "path": "bronze/candidate_sites.parquet",
+        "rows": 8,
+        "bytes": 1351,
+        "grain": [
+          "candidate_site_id"
+        ],
+        "inputs": [
+          "src.data_generation"
+        ]
+      },
+      {
+        "layer": "silver",
+        "dataset": "dim_store",
+        "path": "silver/dim_store.parquet",
+        "rows": 8,
+        "bytes": 1064,
+        "grain": [
+          "store_id"
+        ],
+        "inputs": [
+          "bronze/store_metadata"
+        ]
+      },
+      {
+        "layer": "silver",
+        "dataset": "dim_sku",
+        "path": "silver/dim_sku.parquet",
+        "rows": 12,
+        "bytes": 984,
+        "grain": [
+          "sku_id"
+        ],
+        "inputs": [
+          "bronze/sku_metadata"
+        ]
+      },
+      {
+        "layer": "silver",
+        "dataset": "fact_daily_sales",
+        "path": "silver/fact_daily_sales.parquet",
+        "rows": 4320,
+        "bytes": 83897,
+        "grain": [
+          "date",
+          "store_id",
+          "sku_id"
+        ],
+        "inputs": [
+          "bronze/sales_transactions"
+        ]
+      },
+      {
+        "layer": "gold",
+        "dataset": "daily_store_sales",
+        "path": "gold/daily_store_sales.parquet",
+        "rows": 360,
+        "bytes": 7363,
+        "grain": [
+          "date",
+          "store_id"
+        ],
+        "inputs": [
+          "silver/fact_daily_sales"
+        ]
+      }
+    ]
+  },
+  "stage": "publish_manifest",
+  "champion_model": "elasticnet"
+}
